@@ -21,8 +21,8 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
- * An experimental fixed platform pool whose workers can launch queued tasks on virtual threads
- * during supported Blockless waits. The waiting caller keeps its thread and stack.
+ * A platform-thread executor whose workers start queued tasks on virtual threads while waiting
+ * through Blockless. The waiting caller keeps its thread and stack.
  *
  * <p>The worker count limits platform workers; {@code maxHelped} separately limits helped tasks.
  * Use {@link PropagatingExecutorService} for explicit context propagation. Helped threads inherit
@@ -33,7 +33,7 @@ import java.util.function.Consumer;
  * If a helper cannot start, that wait throws and the queued task remains available to platform
  * workers. This API is experimental and may change.
  */
-public final class LazyHelpingExecutor extends AbstractExecutorService {
+public final class BlocklessHelpingExecutor extends AbstractExecutorService {
   private final ReentrantLock state = new ReentrantLock();
   private final Condition progress = state.newCondition();
   private final LinkedBlockingDeque<Runnable> queue = new LinkedBlockingDeque<>();
@@ -54,7 +54,7 @@ public final class LazyHelpingExecutor extends AbstractExecutorService {
 
   /** Creates fixed platform workers from {@code factory} with unbounded helping. */
   public static ExecutorService newFixedThreadPool(int workers, ThreadFactory factory) {
-    return new LazyHelpingExecutor(workers, factory, Integer.MAX_VALUE, Thread::start);
+    return new BlocklessHelpingExecutor(workers, factory, Integer.MAX_VALUE, Thread::start);
   }
 
   /** Creates fixed non-daemon platform workers and at most {@code maxHelped} helped tasks. */
@@ -65,11 +65,12 @@ public final class LazyHelpingExecutor extends AbstractExecutorService {
   /** Creates fixed platform workers from {@code factory}, with a separate cap on helped tasks. */
   public static ExecutorService newFixedThreadPool(
       int workers, int maxHelped, ThreadFactory factory) {
-    return new LazyHelpingExecutor(workers, factory, maxHelped, Thread::start);
+    return new BlocklessHelpingExecutor(workers, factory, maxHelped, Thread::start);
   }
 
   // Test seam: the starter either starts the supplied thread or throws before starting it.
-  LazyHelpingExecutor(int workers, ThreadFactory factory, int maxHelped, Consumer<Thread> starter) {
+  BlocklessHelpingExecutor(
+      int workers, ThreadFactory factory, int maxHelped, Consumer<Thread> starter) {
     if (maxHelped < 1) throw new IllegalArgumentException("maxHelped must be positive");
     Objects.requireNonNull(factory, "factory");
     this.maxHelped = maxHelped;
@@ -255,7 +256,7 @@ public final class LazyHelpingExecutor extends AbstractExecutorService {
       this.task = task;
       virtual =
           Thread.ofVirtual()
-              .name("lazy-help-" + sequence.incrementAndGet())
+              .name("blockless-help-" + sequence.incrementAndGet())
               .unstarted(this::runHelped);
     }
 
@@ -269,7 +270,7 @@ public final class LazyHelpingExecutor extends AbstractExecutorService {
       } finally {
         state.unlock();
       }
-      HelpingWait.CURRENT.set(LazyHelpingExecutor.this);
+      HelpingWait.CURRENT.set(BlocklessHelpingExecutor.this);
       try {
         task.run();
       } finally {

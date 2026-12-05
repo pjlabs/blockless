@@ -14,7 +14,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 @Timeout(10)
-class LazyHelpingLifecycleTest {
+class BlocklessHelpingLifecycleTest {
   @Test
   void terminationWaitsForQueuedCancellationHooksAndLaterFutures() throws Exception {
     final var started = new CountDownLatch(1);
@@ -22,7 +22,7 @@ class LazyHelpingLifecycleTest {
     final var hookEntered = new CountDownLatch(1);
     final var releaseHook = new CountDownLatch(1);
     final var shutdownReturned = new CompletableFuture<Void>();
-    final var executor = LazyHelpingExecutor.newFixedThreadPool(1);
+    final var executor = BlocklessHelpingExecutor.newFixedThreadPool(1);
     Thread stopper = null;
     try {
       executor.submit(
@@ -86,7 +86,7 @@ class LazyHelpingLifecycleTest {
                       awaitUninterruptibly(releaseWorker);
                       runner.run();
                     });
-    final var executor = LazyHelpingExecutor.newFixedThreadPool(1, factory);
+    final var executor = BlocklessHelpingExecutor.newFixedThreadPool(1, factory);
     final Runnable task = executions::incrementAndGet;
     try {
       executor.execute(task);
@@ -118,7 +118,7 @@ class LazyHelpingLifecycleTest {
           }
           return Thread.ofPlatform().unstarted(task);
         };
-    final var executor = LazyHelpingExecutor.newFixedThreadPool(2, factory);
+    final var executor = BlocklessHelpingExecutor.newFixedThreadPool(2, factory);
     try {
       final var task =
           executor.submit(

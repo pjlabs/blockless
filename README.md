@@ -189,10 +189,10 @@ your service already has. No version conflicts.
 
 Apache 2.0
 
-## Experimental: lazy helping
+## Experimental: BlocklessHelpingExecutor
 
 When every worker in a platform pool is waiting for I/O, new tasks remain queued.
-`LazyHelpingExecutor` lets a waiting worker keep that queue moving by starting
+`BlocklessHelpingExecutor` lets a waiting worker keep that queue moving by starting
 queued tasks on virtual threads. Business code still reads synchronously.
 
 The design has three steps:
@@ -211,7 +211,7 @@ share the JDK's native carrier threads; they do not need a native thread per tas
 Create the executor once and submit the outer task containing the wait:
 
 ```java
-var requests = LazyHelpingExecutor.newFixedThreadPool(4);
+var requests = BlocklessHelpingExecutor.newFixedThreadPool(4);
 var result = requests.submit(() -> {
     var user = Blockless.supplier(() -> loadUser(id));
     return user.get();
@@ -227,7 +227,7 @@ The submitting thread is outside this boundary. Calling `result.get()` there is
 an ordinary Future wait. To keep a platform submitting thread available, hand off
 the task and return instead of waiting for the outer Future.
 
-Use `LazyHelpingExecutor.newFixedThreadPool(4, maxHelped)` with a positive
+Use `BlocklessHelpingExecutor.newFixedThreadPool(4, maxHelped)` with a positive
 `maxHelped` to cap concurrent helped tasks across the executor. Size the cap to
 the downstream resource, such as a database connection pool, allowing room for
 platform workers' tasks. When the cap is reached, work stays queued until a
@@ -237,7 +237,7 @@ factory. Overloads without `maxHelped` leave helping unbounded.
 
 ### Five requests with one platform worker
 
-Use `LazyHelpingExecutor.newFixedThreadPool(1)`. Assume all five requests execute
+Use `BlocklessHelpingExecutor.newFixedThreadPool(1)`. Assume all five requests execute
 the task shown above, and request 1's I/O stays pending while requests 2–5 arrive.
 
 Platform worker `P` starts request 1. Its supplier starts an I/O virtual thread.
@@ -318,9 +318,8 @@ removes pinning due to synchronization through [JEP 491](https://openjdk.org/jep
 
 ### About the name
 
-"Lazy helping" is a descriptive working name chosen for this implementation,
-not a standard Java feature. "Lazy" means it activates during a supported wait;
-"helping" means the waiting worker dispatches queued tasks. Related task helping
-exists in the JDK, for example
+`BlocklessHelpingExecutor` names the integration: supported Blockless waits
+activate task helping. "Helping" means the waiting worker dispatches queued
+tasks onto virtual threads. Related task helping exists in the JDK, for example
 [`ForkJoinTask.helpQuiesce()`](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ForkJoinTask.html#helpQuiesce()).
 That method executes tasks; this executor dispatches them onto virtual threads.

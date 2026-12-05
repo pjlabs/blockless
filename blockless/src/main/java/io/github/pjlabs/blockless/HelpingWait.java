@@ -7,7 +7,7 @@ import java.util.concurrent.CountDownLatch;
 /** Lets only this executor's platform workers help their queue while waiting for an outcome. */
 final class HelpingWait {
   static volatile boolean enabled;
-  static final ThreadLocal<LazyHelpingExecutor> CURRENT = new ThreadLocal<>();
+  static final ThreadLocal<BlocklessHelpingExecutor> CURRENT = new ThreadLocal<>();
   private static final ConcurrentHashMap<CountDownLatch, CopyOnWriteArrayList<Registration>>
       WAITERS = new ConcurrentHashMap<>();
 
@@ -53,5 +53,5 @@ final class HelpingWait {
     }
   }
 
-  private record Registration(LazyHelpingExecutor owner) {}
+  private record Registration(BlocklessHelpingExecutor owner) {}
 }

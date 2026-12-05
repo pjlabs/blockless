@@ -31,13 +31,13 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 @Timeout(10)
-class LazyHelpingExecutorTest {
+class BlocklessHelpingExecutorTest {
   private static final ThreadLocal<String> CONTEXT = new ThreadLocal<>();
   private static final InheritableThreadLocal<String> INHERITED = new InheritableThreadLocal<>();
 
   @Test
   void usesOrdinarySuppliersAndReturnsTheirValues() throws Exception {
-    try (final var executor = LazyHelpingExecutor.newFixedThreadPool(1)) {
+    try (final var executor = BlocklessHelpingExecutor.newFixedThreadPool(1)) {
       final var user =
           executor.submit(
               () -> {
@@ -53,11 +53,13 @@ class LazyHelpingExecutorTest {
   @ValueSource(ints = {0, -1})
   void rejectsNonPositiveHelpedLimits(int maxHelped) {
     assertThrows(
-        IllegalArgumentException.class, () -> LazyHelpingExecutor.newFixedThreadPool(1, maxHelped));
+        IllegalArgumentException.class,
+        () -> BlocklessHelpingExecutor.newFixedThreadPool(1, maxHelped));
     assertThrows(
         IllegalArgumentException.class,
         () ->
-            LazyHelpingExecutor.newFixedThreadPool(1, maxHelped, Executors.defaultThreadFactory()));
+            BlocklessHelpingExecutor.newFixedThreadPool(
+                1, maxHelped, Executors.defaultThreadFactory()));
   }
 
   @Nested
@@ -112,7 +114,7 @@ class LazyHelpingExecutorTest {
                   .unstarted(task);
       CONTEXT.set("submitter");
       INHERITED.set("submitter");
-      try (final var executor = LazyHelpingExecutor.newFixedThreadPool(1, factory)) {
+      try (final var executor = BlocklessHelpingExecutor.newFixedThreadPool(1, factory)) {
         try {
           final var caller =
               executor.submit(
@@ -183,7 +185,7 @@ class LazyHelpingExecutorTest {
       final var finish = new Semaphore(0);
       final var running = new AtomicInteger();
       final var peak = new AtomicInteger();
-      try (final var executor = LazyHelpingExecutor.newFixedThreadPool(1, 2)) {
+      try (final var executor = BlocklessHelpingExecutor.newFixedThreadPool(1, 2)) {
         try {
           final var caller = executor.submit(user::get);
           final var queued = new ArrayList<Future<Void>>();
@@ -228,7 +230,7 @@ class LazyHelpingExecutorTest {
       final var releaseFailure = new CountDownLatch(1);
       final var uncaught = new CompletableFuture<Throwable>();
       final var failure = new IllegalStateException("helped task failed");
-      try (final var executor = LazyHelpingExecutor.newFixedThreadPool(1, 1)) {
+      try (final var executor = BlocklessHelpingExecutor.newFixedThreadPool(1, 1)) {
         try {
           final var caller = executor.submit(user::get);
           executor.execute(
@@ -261,7 +263,7 @@ class LazyHelpingExecutorTest {
       final var launches = new AtomicInteger();
       final var failure = new RejectedExecutionException("helped launch failed");
       try (final var executor =
-          new LazyHelpingExecutor(
+          new BlocklessHelpingExecutor(
               1,
               Executors.defaultThreadFactory(),
               1,
@@ -311,8 +313,8 @@ class LazyHelpingExecutorTest {
       final var stage = new CompletableFuture<String>();
       final var user = Blockless.supplier(stage);
       final var atGet = new CountDownLatch(2);
-      try (final var first = LazyHelpingExecutor.newFixedThreadPool(1);
-          final var second = LazyHelpingExecutor.newFixedThreadPool(1)) {
+      try (final var first = BlocklessHelpingExecutor.newFixedThreadPool(1);
+          final var second = BlocklessHelpingExecutor.newFixedThreadPool(1)) {
         try {
           final var one =
               first.submit(
@@ -345,7 +347,7 @@ class LazyHelpingExecutorTest {
       final var started = new CountDownLatch(1);
       final var enterGet = new CountDownLatch(1);
       final var releaseBody = new CountDownLatch(1);
-      try (final var executor = LazyHelpingExecutor.newFixedThreadPool(1)) {
+      try (final var executor = BlocklessHelpingExecutor.newFixedThreadPool(1)) {
         try {
           final var caller =
               executor.submit(
@@ -384,7 +386,7 @@ class LazyHelpingExecutorTest {
       final var nativeCleanup = new CountDownLatch(1);
       final var originalFailure = new IllegalStateException("foreign done failed");
       final var secondCleanup = new AtomicInteger();
-      try (final var executor = LazyHelpingExecutor.newFixedThreadPool(1)) {
+      try (final var executor = BlocklessHelpingExecutor.newFixedThreadPool(1)) {
         try {
           final var nativeTask =
               executor.submit(
@@ -448,7 +450,7 @@ class LazyHelpingExecutorTest {
       final var nativeInterrupted = new AtomicBoolean();
       final var foreignInterrupted = new AtomicBoolean();
       final var cleanups = new AtomicInteger();
-      try (final var executor = LazyHelpingExecutor.newFixedThreadPool(1)) {
+      try (final var executor = BlocklessHelpingExecutor.newFixedThreadPool(1)) {
         try {
           final var caller =
               executor.submit(
