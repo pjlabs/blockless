@@ -10,7 +10,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
@@ -255,55 +254,28 @@ class BlocklessHelpingExecutorTest {
     }
 
     @Test
-    void failedHelpedLaunchUnwindsWaitAndLetsQueuedCompletionRun() throws Exception {
+    void sharedOutcomeWakesAllWaitingWorkersInOneExecutor() throws Exception {
       final var stage = new CompletableFuture<String>();
       final var user = Blockless.supplier(stage);
-      final var enterGet = new CountDownLatch(1);
-      final var launchAttempted = new CountDownLatch(1);
-      final var launches = new AtomicInteger();
-      final var failure = new RejectedExecutionException("helped launch failed");
-      try (final var executor =
-          new BlocklessHelpingExecutor(
-              1,
-              Executors.defaultThreadFactory(),
-              1,
-              thread -> {
-                if (launches.incrementAndGet() == 1) {
-                  launchAttempted.countDown();
-                  throw failure;
-                }
-                thread.start();
-              })) {
+      final var atGet = new CountDownLatch(3);
+      try (final var executor = BlocklessHelpingExecutor.newFixedThreadPool(3)) {
         try {
-          final var caller =
-              executor.submit(
-                  () -> {
-                    enterGet.await();
-                    return user.get();
-                  });
-          // Only queued work can complete stage; the test thread never completes it on success.
-          final var queued =
-              executor.submit(
-                  () -> {
-                    assertFalse(Thread.currentThread().isVirtual());
-                    stage.complete("Ada");
-                    return "completed";
-                  });
-          executor.shutdown();
-          enterGet.countDown();
-          assertTrue(launchAttempted.await(5, TimeUnit.SECONDS));
-          assertSame(
-              failure,
-              assertThrows(ExecutionException.class, () -> caller.get(5, TimeUnit.SECONDS))
-                  .getCause());
-          assertEquals("completed", queued.get(5, TimeUnit.SECONDS));
-          assertEquals("Ada", stage.get(5, TimeUnit.SECONDS));
-          assertEquals("Ada", user.get());
-          assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
-          assertEquals(1, launches.get());
-        } finally {
-          enterGet.countDown();
+          final var callers = new ArrayList<Future<String>>();
+          for (var i = 0; i < 3; i++) {
+            callers.add(
+                executor.submit(
+                    () -> {
+                      atGet.countDown();
+                      return user.get();
+                    }));
+          }
+          assertTrue(atGet.await(5, TimeUnit.SECONDS));
+          assertTrue(
+              executor.submit(() -> Thread.currentThread().isVirtual()).get(5, TimeUnit.SECONDS));
           stage.complete("Ada");
+          for (final var caller : callers) assertEquals("Ada", caller.get(5, TimeUnit.SECONDS));
+        } finally {
+          stage.complete("cleanup");
         }
       }
     }
@@ -375,62 +347,6 @@ class BlocklessHelpingExecutorTest {
         } finally {
           enterGet.countDown();
           releaseBody.countDown();
-        }
-      }
-    }
-
-    @Test
-    void shutdownNowInterruptsBeforeCallingQueuedHooksAndSettlesEveryFuture() throws Exception {
-      final var started = new CountDownLatch(1);
-      final var hold = new CountDownLatch(1);
-      final var nativeCleanup = new CountDownLatch(1);
-      final var originalFailure = new IllegalStateException("foreign done failed");
-      final var secondCleanup = new AtomicInteger();
-      try (final var executor = BlocklessHelpingExecutor.newFixedThreadPool(1)) {
-        try {
-          final var nativeTask =
-              executor.submit(
-                  () -> {
-                    started.countDown();
-                    try {
-                      hold.await();
-                    } finally {
-                      if (executor.isShutdown()) nativeCleanup.countDown();
-                    }
-                    return null;
-                  });
-          assertTrue(started.await(5, TimeUnit.SECONDS));
-          final var first =
-              new FutureTask<Void>(() -> null) {
-                @Override
-                protected void done() {
-                  // This calls back into owner state from the interrupted native finally.
-                  try {
-                    assertTrue(nativeCleanup.await(1, TimeUnit.SECONDS));
-                  } catch (InterruptedException failure) {
-                    throw new AssertionError(failure);
-                  }
-                  throw originalFailure;
-                }
-              };
-          final var second =
-              new FutureTask<Void>(() -> null) {
-                @Override
-                protected void done() {
-                  secondCleanup.incrementAndGet();
-                }
-              };
-          executor.execute(first);
-          executor.execute(second);
-          assertSame(
-              originalFailure, assertThrows(IllegalStateException.class, executor::shutdownNow));
-          assertTrue(first.isCancelled());
-          assertTrue(second.isCancelled());
-          assertEquals(1, secondCleanup.get());
-          assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
-          assertTrue(nativeTask.isDone());
-        } finally {
-          hold.countDown();
         }
       }
     }

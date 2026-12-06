@@ -216,7 +216,7 @@ var result = requests.submit(() -> {
     var user = Blockless.supplier(() -> loadUser(id));
     return user.get();
 });
-// Shut down requests with your application.
+// At application shutdown, requests.close() drains accepted work.
 ```
 
 Supported waits are `Blockless.get(...)`, `Blockless.supplier(...).get()` and
@@ -275,11 +275,12 @@ shared queue. An idle worker may take a submission immediately. A worker inside
 a helping wait can also take queued tasks and launch them on virtual threads.
 Only this executor's queue is visible to helping.
 
-One task registry owns accepted work until its body or shutdown cancellation
-cleanup finishes. A helping worker starts queued tasks directly on virtual
-threads. The JDK schedules and resumes those threads; they do not depend on
-their launching platform worker continuing to help. Remaining queued tasks are
-taken by normal platform workers or another helping worker.
+The platform executor owns intake and the shared queue. A helping worker starts
+queued tasks directly on virtual threads. The JDK schedules and resumes those
+threads; they do not depend on their launching platform worker continuing to
+help. Remaining queued tasks are taken by normal platform workers or another
+helping worker. Completion waiting also accounts for helped tasks after they
+leave the platform queue.
 
 ### Scope and shutdown
 
@@ -294,12 +295,16 @@ The original platform worker waits for a signal when it has no queued work to
 launch or the helping cap has been reached. Its stack stays on that worker
 throughout the wait.
 
-`shutdown()` rejects new submissions and returns without waiting. Accepted tasks
-continue processing; use `awaitTermination()` or `close()` to wait for running
-outer tasks, including helped tasks, to exit. A cancelled Future
-can be done before its task's `finally` finishes, so termination tracks actual
-task exit. `shutdownNow()` interrupts running tasks and cancels queued Future
-tasks. Supplier bodies retain their existing separate lifetime and are not
+`shutdown()` closes intake through the platform executor and returns without
+waiting. Accepted queued work drains with helping still active. Use
+`awaitTermination()` or `close()` to wait for outer tasks, including helped tasks,
+to finish their cleanup. A cancelled Future can be done before its task's
+`finally` finishes, so completion waiting follows the actual task body.
+
+`shutdownNow()` requests interruption of running tasks and returns unstarted
+tasks from the platform queue using the JDK executor's semantics. The caller
+owns those returned tasks, including cancelling or resubmitting returned
+Futures. Supplier bodies retain their existing separate lifetime and are not
 cancelled with a waiting caller.
 
 If starting a helped thread fails, the current `get()` throws that failure. The

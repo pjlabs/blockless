@@ -2,13 +2,18 @@ package io.github.pjlabs.blockless;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -16,93 +21,114 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(10)
 class BlocklessHelpingLifecycleTest {
   @Test
-  void terminationWaitsForQueuedCancellationHooksAndLaterFutures() throws Exception {
-    final var started = new CountDownLatch(1);
-    final var holdWorker = new CountDownLatch(1);
-    final var hookEntered = new CountDownLatch(1);
-    final var releaseHook = new CountDownLatch(1);
-    final var shutdownReturned = new CompletableFuture<Void>();
-    final var executor = BlocklessHelpingExecutor.newFixedThreadPool(1);
-    Thread stopper = null;
-    try {
-      executor.submit(
-          () -> {
-            started.countDown();
-            holdWorker.await();
-            return null;
-          });
-      assertTrue(started.await(5, TimeUnit.SECONDS));
-      final var first =
-          new FutureTask<Void>(() -> null) {
-            @Override
-            protected void done() {
-              hookEntered.countDown();
-              awaitUninterruptibly(releaseHook);
-            }
-          };
-      final var second = new FutureTask<Void>(() -> null);
-      executor.execute(first);
-      executor.execute(second);
-      stopper =
-          Thread.ofPlatform()
-              .start(
+  void shutdownClosesIntakeAndDrainsQueuedTasksWithHelping() throws Exception {
+    final var enterWait = new CountDownLatch(1);
+    final var stage = new CompletableFuture<String>();
+    final var completed = new AtomicInteger();
+    try (final var executor = BlocklessHelpingExecutor.newFixedThreadPool(1, 2)) {
+      try {
+        final var caller =
+            executor.submit(
+                () -> {
+                  enterWait.await();
+                  return Blockless.get(stage);
+                });
+        final var queued = new ArrayList<Future<Boolean>>();
+        for (var i = 0; i < 128; i++) {
+          queued.add(
+              executor.submit(
                   () -> {
-                    try {
-                      executor.shutdownNow();
-                      shutdownReturned.complete(null);
-                    } catch (Throwable failure) {
-                      shutdownReturned.completeExceptionally(failure);
-                    }
-                  });
-      assertTrue(hookEntered.await(5, TimeUnit.SECONDS));
-      assertFalse(executor.awaitTermination(50, TimeUnit.MILLISECONDS));
-      assertFalse(executor.isTerminated());
-      assertFalse(second.isDone());
-      releaseHook.countDown();
-      shutdownReturned.get(5, TimeUnit.SECONDS);
-      assertTrue(first.isCancelled());
-      assertTrue(second.isCancelled());
-      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
-    } finally {
-      releaseHook.countDown();
-      holdWorker.countDown();
-      if (stopper != null) stopper.join(5000);
-      executor.shutdownNow();
-      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+                    completed.incrementAndGet();
+                    return Thread.currentThread().isVirtual();
+                  }));
+        }
+        executor.shutdown();
+        assertTrue(executor.isShutdown());
+        assertThrows(RejectedExecutionException.class, () -> executor.execute(() -> {}));
+        enterWait.countDown();
+        for (final var task : queued) assertTrue(task.get(5, TimeUnit.SECONDS));
+        assertEquals(128, completed.get());
+        assertFalse(caller.isDone());
+        stage.complete("done");
+        assertEquals("done", caller.get(5, TimeUnit.SECONDS));
+        assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+      } finally {
+        enterWait.countDown();
+        stage.complete("cleanup");
+      }
     }
   }
 
   @Test
-  void shutdownNowReturnsTasksClaimedByAWorkerBeforeTheirBodiesStart() throws Exception {
-    final var claimed = new CountDownLatch(1);
-    final var releaseWorker = new CountDownLatch(1);
-    final var executions = new AtomicInteger();
-    final ThreadFactory factory =
-        runner ->
-            Thread.ofPlatform()
-                .unstarted(
-                    () -> {
-                      claimed.countDown();
-                      awaitUninterruptibly(releaseWorker);
-                      runner.run();
-                    });
-    final var executor = BlocklessHelpingExecutor.newFixedThreadPool(1, factory);
-    final Runnable task = executions::incrementAndGet;
-    try {
-      executor.execute(task);
-      assertTrue(claimed.await(5, TimeUnit.SECONDS));
-      final var queued = executor.submit(() -> "queued");
-      final var abandoned = executor.shutdownNow();
-      assertTrue(abandoned.contains(task));
-      assertTrue(abandoned.contains(queued));
-      assertTrue(queued.isCancelled());
-      releaseWorker.countDown();
-      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
-      assertEquals(0, executions.get());
-    } finally {
-      releaseWorker.countDown();
-      executor.shutdownNow();
-      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+  void gracefulShutdownWaitsForHelpedWorkAfterPlatformCallerReturns() throws Exception {
+    final var stage = new CompletableFuture<String>();
+    final var helpedStarted = new CountDownLatch(1);
+    final var releaseCleanup = new CountDownLatch(1);
+    try (final var executor = BlocklessHelpingExecutor.newFixedThreadPool(1)) {
+      try {
+        final var caller = executor.submit(() -> Blockless.get(stage));
+        final var helped =
+            executor.submit(
+                () -> {
+                  try {
+                    helpedStarted.countDown();
+                    return "helped";
+                  } finally {
+                    awaitUninterruptibly(releaseCleanup);
+                  }
+                });
+        assertTrue(helpedStarted.await(5, TimeUnit.SECONDS));
+        executor.shutdown();
+        stage.complete("caller done");
+        assertEquals("caller done", caller.get(5, TimeUnit.SECONDS));
+        assertFalse(executor.awaitTermination(50, TimeUnit.MILLISECONDS));
+        assertFalse(executor.isTerminated());
+        releaseCleanup.countDown();
+        assertEquals("helped", helped.get(5, TimeUnit.SECONDS));
+        assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+      } finally {
+        stage.complete("cleanup");
+        releaseCleanup.countDown();
+      }
+    }
+  }
+
+  @Test
+  void shutdownNowReturnsQueuedWorkAndInterruptsRunningWork() throws Exception {
+    final var started = new CountDownLatch(1);
+    final var hold = new CountDownLatch(1);
+    final var interrupted = new AtomicBoolean();
+    final var queuedExecutions = new AtomicInteger();
+    try (final var executor = BlocklessHelpingExecutor.newFixedThreadPool(1)) {
+      try {
+        final var running =
+            executor.submit(
+                () -> {
+                  started.countDown();
+                  try {
+                    hold.await();
+                  } catch (InterruptedException failure) {
+                    interrupted.set(true);
+                  }
+                });
+        assertTrue(started.await(5, TimeUnit.SECONDS));
+        final Runnable queued = queuedExecutions::incrementAndGet;
+        final var future = new FutureTask<Void>(() -> null);
+        executor.execute(queued);
+        executor.execute(future);
+        final var abandoned = executor.shutdownNow();
+        assertTrue(abandoned.contains(queued));
+        assertTrue(abandoned.contains(future));
+        running.get(5, TimeUnit.SECONDS);
+        assertTrue(interrupted.get());
+        assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        assertEquals(0, queuedExecutions.get());
+        // As with ThreadPoolExecutor, the caller owns the returned, unstarted Futures.
+        assertFalse(future.isDone());
+        assertTrue(future.cancel(false));
+      } finally {
+        hold.countDown();
+      }
     }
   }
 
@@ -113,30 +139,28 @@ class BlocklessHelpingLifecycleTest {
     final var releaseWorker = new CountDownLatch(1);
     final ThreadFactory factory =
         task -> {
-          if (attempts.incrementAndGet() == 2) {
+          if (attempts.incrementAndGet() == 2)
             throw new IllegalStateException("second worker unavailable");
-          }
           return Thread.ofPlatform().unstarted(task);
         };
-    final var executor = BlocklessHelpingExecutor.newFixedThreadPool(2, factory);
-    try {
-      final var task =
-          executor.submit(
-              () -> {
-                started.countDown();
-                releaseWorker.await();
-                return "done";
-              });
-      assertTrue(started.await(5, TimeUnit.SECONDS));
-      executor.shutdown();
-      releaseWorker.countDown();
-      assertEquals("done", task.get(5, TimeUnit.SECONDS));
-      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
-      assertEquals(1, attempts.get());
-    } finally {
-      releaseWorker.countDown();
-      executor.shutdownNow();
-      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+    try (final var executor = BlocklessHelpingExecutor.newFixedThreadPool(2, factory)) {
+      try {
+        final var task =
+            executor.submit(
+                () -> {
+                  started.countDown();
+                  releaseWorker.await();
+                  return "done";
+                });
+        assertTrue(started.await(5, TimeUnit.SECONDS));
+        executor.shutdown();
+        releaseWorker.countDown();
+        assertEquals("done", task.get(5, TimeUnit.SECONDS));
+        assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        assertEquals(1, attempts.get());
+      } finally {
+        releaseWorker.countDown();
+      }
     }
   }
 

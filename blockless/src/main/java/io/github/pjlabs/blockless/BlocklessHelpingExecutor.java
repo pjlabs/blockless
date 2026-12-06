@@ -1,24 +1,21 @@
 package io.github.pjlabs.blockless;
 
-import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.AbstractExecutorService;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.Condition;
-import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.Consumer;
 
 /**
  * A platform-thread executor whose workers start queued tasks on virtual threads while waiting
@@ -28,24 +25,24 @@ import java.util.function.Consumer;
  * Use {@link PropagatingExecutorService} for explicit context propagation. Helped threads inherit
  * inheritable thread locals and the context class loader at submission time.
  *
- * <p>Shutdown starts termination without waiting. Termination includes actual task exit and queued
- * Future cancellation hooks. Independently started supplier bodies retain their separate lifetime.
- * If a helper cannot start, that wait throws and the queued task remains available to platform
- * workers. This API is experimental and may change.
+ * <p>{@link #shutdown()} closes intake and lets accepted work drain, with helping still active. Use
+ * {@link #awaitTermination} or {@link #close()} to wait for task bodies and their cleanup,
+ * including helped tasks. Independently started supplier bodies retain their separate lifetime.
+ * {@link #shutdownNow()} requests interruption and returns unstarted tasks using the platform
+ * executor's queue semantics. This API is experimental and may change.
  */
 public final class BlocklessHelpingExecutor extends AbstractExecutorService {
-  private final ReentrantLock state = new ReentrantLock();
-  private final Condition progress = state.newCondition();
   private final LinkedBlockingDeque<Runnable> queue = new LinkedBlockingDeque<>();
-  // Authoritative ownership from acceptance until task exit or cancellation cleanup.
-  private final Set<Dispatch> pending = new LinkedHashSet<>();
   private final ThreadPoolExecutor platform;
-  private final int maxHelped;
-  private final Consumer<Thread> helperStarter;
+  private final Semaphore helpedSlots;
+  private final Set<Thread> helped = ConcurrentHashMap.newKeySet();
+  private final Set<Semaphore> waiters = ConcurrentHashMap.newKeySet();
   private final AtomicLong sequence = new AtomicLong();
-  private int runningHelped;
-  private boolean shutdown;
-  private boolean stopped;
+  // Intake holds one registration until shutdown closes it.
+  private final AtomicLong outstanding = new AtomicLong(1);
+  private final AtomicBoolean intakeClosed = new AtomicBoolean();
+  private final CountDownLatch drained = new CountDownLatch(1);
+  private volatile boolean stopping;
 
   /** Creates fixed non-daemon platform workers with unbounded helping. */
   public static ExecutorService newFixedThreadPool(int workers) {
@@ -54,7 +51,7 @@ public final class BlocklessHelpingExecutor extends AbstractExecutorService {
 
   /** Creates fixed platform workers from {@code factory} with unbounded helping. */
   public static ExecutorService newFixedThreadPool(int workers, ThreadFactory factory) {
-    return new BlocklessHelpingExecutor(workers, factory, Integer.MAX_VALUE, Thread::start);
+    return new BlocklessHelpingExecutor(workers, 0, factory);
   }
 
   /** Creates fixed non-daemon platform workers and at most {@code maxHelped} helped tasks. */
@@ -65,16 +62,13 @@ public final class BlocklessHelpingExecutor extends AbstractExecutorService {
   /** Creates fixed platform workers from {@code factory}, with a separate cap on helped tasks. */
   public static ExecutorService newFixedThreadPool(
       int workers, int maxHelped, ThreadFactory factory) {
-    return new BlocklessHelpingExecutor(workers, factory, maxHelped, Thread::start);
+    if (maxHelped < 1) throw new IllegalArgumentException("maxHelped must be positive");
+    return new BlocklessHelpingExecutor(workers, maxHelped, factory);
   }
 
-  // Test seam: the starter either starts the supplied thread or throws before starting it.
-  BlocklessHelpingExecutor(
-      int workers, ThreadFactory factory, int maxHelped, Consumer<Thread> starter) {
-    if (maxHelped < 1) throw new IllegalArgumentException("maxHelped must be positive");
+  BlocklessHelpingExecutor(int workers, int maxHelped, ThreadFactory factory) {
     Objects.requireNonNull(factory, "factory");
-    this.maxHelped = maxHelped;
-    helperStarter = Objects.requireNonNull(starter, "starter");
+    helpedSlots = maxHelped == 0 ? null : new Semaphore(maxHelped);
     platform =
         new ThreadPoolExecutor(
             workers,
@@ -93,164 +87,118 @@ public final class BlocklessHelpingExecutor extends AbstractExecutorService {
 
   @Override
   public void execute(Runnable task) {
-    final var dispatch = new Dispatch(Objects.requireNonNull(task, "task"));
-    state.lock();
+    Objects.requireNonNull(task, "task");
+    if (platform.isShutdown()) throw new RejectedExecutionException("Executor shut down");
+    final var dispatch = new Dispatch(task);
+    registerTask();
     try {
-      if (shutdown) throw new RejectedExecutionException("Executor shut down");
-      pending.add(dispatch);
-      try {
-        platform.execute(dispatch);
-      } catch (RuntimeException | Error failure) {
-        dispatch.status = Status.CANCELLING;
-        pending.remove(dispatch);
-        queue.remove(dispatch);
-        throw failure;
-      }
-      progress.signalAll();
-    } finally {
-      state.unlock();
+      platform.execute(dispatch);
+    } catch (RuntimeException | Error failure) {
+      queue.remove(dispatch);
+      taskFinished();
+      throw failure;
     }
+    signalProgress();
   }
 
   void signalProgress() {
-    state.lock();
-    try {
-      progress.signalAll();
-    } finally {
-      state.unlock();
-    }
+    waiters.forEach(Semaphore::release);
   }
 
   void helpUntil(CountDownLatch latch) throws InterruptedException {
-    state.lockInterruptibly();
+    final var wake = new Semaphore(0);
+    waiters.add(wake);
     try {
-      while (latch.getCount() != 0) {
-        if (Thread.interrupted()) throw new InterruptedException();
-        if (stopped) throw new InterruptedException("Executor stopped");
-        if (queue.isEmpty() || runningHelped == maxHelped) {
-          progress.await();
-        } else {
-          final var dispatch = (Dispatch) queue.poll();
-          // A platform worker may have taken the queued task first.
-          if (dispatch == null) continue;
-          startHelped(dispatch);
-        }
+      while (true) {
+        wake.drainPermits();
+        if (latch.getCount() == 0) return;
+        if (Thread.interrupted() || stopping) throw new InterruptedException();
+        if (!helpOne()) wake.acquire();
       }
     } finally {
-      state.unlock();
+      waiters.remove(wake);
     }
   }
 
-  // Called with state held: claim and start form one transition for shutdownNow.
-  private void startHelped(Dispatch dispatch) {
-    dispatch.status = Status.RUNNING;
-    dispatch.runner = dispatch.virtual;
-    runningHelped++;
+  private boolean helpOne() {
+    if (helpedSlots != null && !helpedSlots.tryAcquire()) return false;
+    final var dispatch = (Dispatch) queue.poll();
+    if (dispatch == null) {
+      releaseSlot();
+      return false;
+    }
+    helped.add(dispatch.virtual);
     try {
-      helperStarter.accept(dispatch.virtual);
+      dispatch.virtual.start();
     } catch (RuntimeException | Error failure) {
-      runningHelped--;
-      dispatch.status = Status.QUEUED;
-      dispatch.runner = null;
+      helped.remove(dispatch.virtual);
+      releaseSlot();
       queue.addFirst(dispatch);
-      // Unwind this wait so the platform worker can run the requeued task.
+      signalProgress();
       throw failure;
     }
+    if (stopping) dispatch.virtual.interrupt();
+    return true;
+  }
+
+  private void releaseSlot() {
+    if (helpedSlots != null) helpedSlots.release();
   }
 
   @Override
   public void shutdown() {
-    final boolean idle;
-    state.lock();
-    try {
-      shutdown = true;
-      idle = pending.isEmpty();
-      progress.signalAll();
-    } finally {
-      state.unlock();
-    }
-    // Keep platform workers alive until every accepted task and cancellation hook has exited.
-    if (idle) platform.shutdown();
+    platform.shutdown();
+    closeIntake();
   }
 
   @Override
   public List<Runnable> shutdownNow() {
-    final var cancelled = new ArrayList<Dispatch>();
-    final var interrupted = new ArrayList<Thread>();
-    state.lock();
-    try {
-      shutdown = true;
-      stopped = true;
-      for (final var dispatch : pending) {
-        if (dispatch.status == Status.QUEUED) {
-          dispatch.status = Status.CANCELLING;
-          cancelled.add(dispatch);
-        } else if (dispatch.status == Status.RUNNING) {
-          interrupted.add(dispatch.runner);
-        }
-      }
-      queue.clear();
-      progress.signalAll();
-    } finally {
-      state.unlock();
-    }
-    Throwable failure = null;
-    for (final var thread : interrupted) {
-      try {
-        thread.interrupt();
-      } catch (RuntimeException | Error thrown) {
-        if (failure == null) failure = thrown;
-        else if (failure != thrown) failure.addSuppressed(thrown);
-      }
-    }
-    // Retain each cancellation in pending until its user-defined hook has returned.
-    for (final var dispatch : cancelled) {
-      try {
-        if (dispatch.task instanceof Future<?> future) future.cancel(false);
-      } catch (RuntimeException | Error thrown) {
-        if (failure == null) failure = thrown;
-        else if (failure != thrown) failure.addSuppressed(thrown);
-      } finally {
-        dispatch.finished(false);
-      }
-    }
-    shutdown();
-    if (failure instanceof RuntimeException runtime) throw runtime;
-    if (failure instanceof Error error) throw error;
-    return cancelled.stream().map(dispatch -> dispatch.task).toList();
+    stopping = true;
+    final var abandoned = platform.shutdownNow();
+    closeIntake();
+    helped.forEach(Thread::interrupt);
+    for (final var task : abandoned) taskFinished();
+    return abandoned.stream().map(task -> ((Dispatch) task).task).toList();
   }
 
   @Override
   public boolean isShutdown() {
-    state.lock();
-    try {
-      return shutdown;
-    } finally {
-      state.unlock();
-    }
+    return platform.isShutdown();
   }
 
   @Override
   public boolean isTerminated() {
-    return platform.isTerminated();
+    return platform.isTerminated() && drained.getCount() == 0;
   }
 
   @Override
   public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
-    return platform.awaitTermination(timeout, unit);
+    final var nanos = unit.toNanos(timeout);
+    final var start = System.nanoTime();
+    if (!platform.awaitTermination(nanos, TimeUnit.NANOSECONDS)) return false;
+    return drained.await(Math.max(0, nanos - (System.nanoTime() - start)), TimeUnit.NANOSECONDS);
   }
 
-  private enum Status {
-    QUEUED,
-    RUNNING,
-    CANCELLING
+  private void registerTask() {
+    long count;
+    do {
+      count = outstanding.get();
+      if (count == 0) throw new RejectedExecutionException("Executor shut down");
+    } while (!outstanding.compareAndSet(count, count + 1));
+  }
+
+  private void taskFinished() {
+    if (outstanding.decrementAndGet() == 0) drained.countDown();
+  }
+
+  private void closeIntake() {
+    if (intakeClosed.compareAndSet(false, true)) taskFinished();
+    signalProgress();
   }
 
   private final class Dispatch implements Runnable {
     private final Runnable task;
     private final Thread virtual;
-    private Thread runner;
-    private Status status = Status.QUEUED;
 
     private Dispatch(Runnable task) {
       this.task = task;
@@ -262,20 +210,12 @@ public final class BlocklessHelpingExecutor extends AbstractExecutorService {
 
     @Override
     public void run() {
-      state.lock();
-      try {
-        if (status != Status.QUEUED) return;
-        status = Status.RUNNING;
-        runner = Thread.currentThread();
-      } finally {
-        state.unlock();
-      }
       HelpingWait.CURRENT.set(BlocklessHelpingExecutor.this);
       try {
         task.run();
       } finally {
         HelpingWait.CURRENT.remove();
-        finished(false);
+        taskFinished();
       }
     }
 
@@ -283,22 +223,11 @@ public final class BlocklessHelpingExecutor extends AbstractExecutorService {
       try {
         task.run();
       } finally {
-        finished(true);
+        helped.remove(Thread.currentThread());
+        releaseSlot();
+        taskFinished();
+        signalProgress();
       }
-    }
-
-    private void finished(boolean helped) {
-      final boolean idle;
-      state.lock();
-      try {
-        if (helped) runningHelped--;
-        pending.remove(this);
-        idle = shutdown && pending.isEmpty();
-        progress.signalAll();
-      } finally {
-        state.unlock();
-      }
-      if (idle) platform.shutdown();
     }
   }
 }
