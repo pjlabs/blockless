@@ -8,14 +8,12 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingDeque;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * A platform-thread executor whose workers start queued tasks on virtual threads while waiting
@@ -27,21 +25,20 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>{@link #shutdown()} closes intake and lets accepted work drain, with helping still active. Use
  * {@link #awaitTermination} or {@link #close()} to wait for task bodies and their cleanup,
- * including helped tasks. Independently started supplier bodies retain their separate lifetime.
- * {@link #shutdownNow()} requests interruption and returns unstarted tasks using the platform
- * executor's queue semantics. This API is experimental and may change.
+ * including helped tasks. The platform executor closes the helped executor after draining.
+ * Independently started supplier bodies retain their separate lifetime. {@link #shutdownNow()}
+ * requests interruption and returns unstarted tasks using the platform executor's queue semantics.
+ * This API is experimental and may change.
  */
 public final class BlocklessHelpingExecutor extends AbstractExecutorService {
   private final LinkedBlockingDeque<Runnable> queue = new LinkedBlockingDeque<>();
   private final ThreadPoolExecutor platform;
+  private final ExecutorService helped;
   private final Semaphore helpedSlots;
-  private final Set<Thread> helped = ConcurrentHashMap.newKeySet();
   private final Set<Semaphore> waiters = ConcurrentHashMap.newKeySet();
-  private final AtomicLong sequence = new AtomicLong();
-  // Intake holds one registration until shutdown closes it.
-  private final AtomicLong outstanding = new AtomicLong(1);
-  private final AtomicBoolean intakeClosed = new AtomicBoolean();
-  private final CountDownLatch drained = new CountDownLatch(1);
+  private final ThreadFactory virtualThreads =
+      Thread.ofVirtual().name("blockless-help-", 0).factory();
+  private final ThreadLocal<Dispatch> launching = new ThreadLocal<>();
   private volatile boolean stopping;
 
   /** Creates fixed non-daemon platform workers with unbounded helping. */
@@ -68,7 +65,17 @@ public final class BlocklessHelpingExecutor extends AbstractExecutorService {
 
   BlocklessHelpingExecutor(int workers, int maxHelped, ThreadFactory factory) {
     Objects.requireNonNull(factory, "factory");
+    if (workers < 1) throw new IllegalArgumentException("workers must be positive");
     helpedSlots = maxHelped == 0 ? null : new Semaphore(maxHelped);
+    // Allocate virtual threads at submission to inherit the submitter's context. Bind the JDK's
+    // task runner when its thread factory is called during helped.execute().
+    helped =
+        Executors.newThreadPerTaskExecutor(
+            runner -> {
+              final var dispatch = Objects.requireNonNull(launching.get());
+              dispatch.helpedRunner = runner;
+              return dispatch.virtual;
+            });
     platform =
         new ThreadPoolExecutor(
             workers,
@@ -81,23 +88,18 @@ public final class BlocklessHelpingExecutor extends AbstractExecutorService {
               if (thread.isVirtual())
                 throw new IllegalArgumentException("Platform factory required");
               return thread;
-            });
+            }) {
+          @Override
+          protected void terminated() {
+            helped.shutdown();
+          }
+        };
     HelpingWait.enabled = true;
   }
 
   @Override
   public void execute(Runnable task) {
-    Objects.requireNonNull(task, "task");
-    if (platform.isShutdown()) throw new RejectedExecutionException("Executor shut down");
-    final var dispatch = new Dispatch(task);
-    registerTask();
-    try {
-      platform.execute(dispatch);
-    } catch (RuntimeException | Error failure) {
-      queue.remove(dispatch);
-      taskFinished();
-      throw failure;
-    }
+    platform.execute(new Dispatch(Objects.requireNonNull(task, "task")));
     signalProgress();
   }
 
@@ -127,17 +129,22 @@ public final class BlocklessHelpingExecutor extends AbstractExecutorService {
       releaseSlot();
       return false;
     }
-    helped.add(dispatch.virtual);
+    launching.set(dispatch);
     try {
-      dispatch.virtual.start();
+      helped.execute(dispatch::runHelped);
     } catch (RuntimeException | Error failure) {
-      helped.remove(dispatch.virtual);
       releaseSlot();
-      queue.addFirst(dispatch);
+      if (stopping) {
+        if (dispatch.task instanceof Future<?> future) future.cancel(false);
+      } else {
+        queue.addFirst(dispatch);
+      }
       signalProgress();
       throw failure;
+    } finally {
+      launching.remove();
     }
-    if (stopping) dispatch.virtual.interrupt();
+
     return true;
   }
 
@@ -148,16 +155,15 @@ public final class BlocklessHelpingExecutor extends AbstractExecutorService {
   @Override
   public void shutdown() {
     platform.shutdown();
-    closeIntake();
+    signalProgress();
   }
 
   @Override
   public List<Runnable> shutdownNow() {
     stopping = true;
     final var abandoned = platform.shutdownNow();
-    closeIntake();
-    helped.forEach(Thread::interrupt);
-    for (final var task : abandoned) taskFinished();
+    helped.shutdownNow();
+    signalProgress();
     return abandoned.stream().map(task -> ((Dispatch) task).task).toList();
   }
 
@@ -168,7 +174,7 @@ public final class BlocklessHelpingExecutor extends AbstractExecutorService {
 
   @Override
   public boolean isTerminated() {
-    return platform.isTerminated() && drained.getCount() == 0;
+    return platform.isTerminated() && helped.isTerminated();
   }
 
   @Override
@@ -176,36 +182,18 @@ public final class BlocklessHelpingExecutor extends AbstractExecutorService {
     final var nanos = unit.toNanos(timeout);
     final var start = System.nanoTime();
     if (!platform.awaitTermination(nanos, TimeUnit.NANOSECONDS)) return false;
-    return drained.await(Math.max(0, nanos - (System.nanoTime() - start)), TimeUnit.NANOSECONDS);
-  }
-
-  private void registerTask() {
-    long count;
-    do {
-      count = outstanding.get();
-      if (count == 0) throw new RejectedExecutionException("Executor shut down");
-    } while (!outstanding.compareAndSet(count, count + 1));
-  }
-
-  private void taskFinished() {
-    if (outstanding.decrementAndGet() == 0) drained.countDown();
-  }
-
-  private void closeIntake() {
-    if (intakeClosed.compareAndSet(false, true)) taskFinished();
-    signalProgress();
+    return helped.awaitTermination(
+        Math.max(0, nanos - (System.nanoTime() - start)), TimeUnit.NANOSECONDS);
   }
 
   private final class Dispatch implements Runnable {
     private final Runnable task;
     private final Thread virtual;
+    private Runnable helpedRunner;
 
     private Dispatch(Runnable task) {
       this.task = task;
-      virtual =
-          Thread.ofVirtual()
-              .name("blockless-help-" + sequence.incrementAndGet())
-              .unstarted(this::runHelped);
+      virtual = virtualThreads.newThread(() -> helpedRunner.run());
     }
 
     @Override
@@ -215,7 +203,6 @@ public final class BlocklessHelpingExecutor extends AbstractExecutorService {
         task.run();
       } finally {
         HelpingWait.CURRENT.remove();
-        taskFinished();
       }
     }
 
@@ -223,9 +210,7 @@ public final class BlocklessHelpingExecutor extends AbstractExecutorService {
       try {
         task.run();
       } finally {
-        helped.remove(Thread.currentThread());
         releaseSlot();
-        taskFinished();
         signalProgress();
       }
     }

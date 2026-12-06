@@ -275,12 +275,11 @@ shared queue. An idle worker may take a submission immediately. A worker inside
 a helping wait can also take queued tasks and launch them on virtual threads.
 Only this executor's queue is visible to helping.
 
-The platform executor owns intake and the shared queue. A helping worker starts
-queued tasks directly on virtual threads. The JDK schedules and resumes those
-threads; they do not depend on their launching platform worker continuing to
-help. Remaining queued tasks are taken by normal platform workers or another
-helping worker. Completion waiting also accounts for helped tasks after they
-leave the platform queue.
+The platform executor owns intake and the shared queue. A helping worker hands
+queued tasks to a JDK virtual-thread executor, which owns their execution and
+completion. The JDK schedules and resumes those threads; they do not depend on
+their launching platform worker continuing to help. Remaining queued tasks are
+taken by normal platform workers or another helping worker.
 
 ### Scope and shutdown
 
@@ -297,9 +296,11 @@ throughout the wait.
 
 `shutdown()` closes intake through the platform executor and returns without
 waiting. Accepted queued work drains with helping still active. Use
-`awaitTermination()` or `close()` to wait for outer tasks, including helped tasks,
-to finish their cleanup. A cancelled Future can be done before its task's
-`finally` finishes, so completion waiting follows the actual task body.
+`awaitTermination()` or `close()` to wait for both executors to finish. Once the
+platform pool drains, its termination hook shuts down the helped executor.
+Each executor tracks its running task bodies through cleanup. A cancelled
+Future can be done before its task's `finally` finishes; completion waiting
+still waits for that body to exit.
 
 `shutdownNow()` requests interruption of running tasks and returns unstarted
 tasks from the platform queue using the JDK executor's semantics. The caller

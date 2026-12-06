@@ -94,6 +94,41 @@ class BlocklessHelpingLifecycleTest {
   }
 
   @Test
+  void shutdownCompletesWithoutAnAwaitTerminationCall() throws Exception {
+    final var stage = new CompletableFuture<String>();
+    final var helpedStarted = new CountDownLatch(1);
+    final var releaseHelped = new CountDownLatch(1);
+    final var executor = BlocklessHelpingExecutor.newFixedThreadPool(1);
+    try {
+      final var caller = executor.submit(() -> Blockless.get(stage));
+      final var helped =
+          executor.submit(
+              () -> {
+                helpedStarted.countDown();
+                releaseHelped.await();
+                return "helped";
+              });
+      assertTrue(helpedStarted.await(5, TimeUnit.SECONDS));
+      executor.shutdown();
+      stage.complete("caller done");
+      assertEquals("caller done", caller.get(5, TimeUnit.SECONDS));
+      assertFalse(executor.isTerminated());
+      releaseHelped.countDown();
+      assertEquals("helped", helped.get(5, TimeUnit.SECONDS));
+      final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (!executor.isTerminated() && System.nanoTime() < deadline) {
+        Thread.sleep(1);
+      }
+      assertTrue(executor.isTerminated());
+    } finally {
+      stage.complete("cleanup");
+      releaseHelped.countDown();
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
   void shutdownNowReturnsQueuedWorkAndInterruptsRunningWork() throws Exception {
     final var started = new CountDownLatch(1);
     final var hold = new CountDownLatch(1);
