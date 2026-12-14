@@ -1202,8 +1202,8 @@ class ParallelTest {
           () -> assertEquals(items, limited.map(items, this::callExternalService)));
 
       assertTrue(peak.get() <= 3, "expected max 3 across both calls, but was " + peak.get());
-      // A worker publishes its result before it releases its permit, so wait for the release.
-      awaitCondition(() -> limit.availablePermits() == 3);
+      // A worker releases its permit before it publishes its result, so all are back by now.
+      assertEquals(3, limit.availablePermits());
     }
 
     @Test
@@ -1222,8 +1222,8 @@ class ParallelTest {
           () -> second.toEither(items, this::callExternalService));
 
       assertTrue(peak.get() <= 2, "expected max 2 across both instances, but was " + peak.get());
-      // A worker publishes its result before it releases its permit, so wait for the release.
-      awaitCondition(() -> limit.availablePermits() == 2);
+      // A worker releases its permit before it publishes its result, so all are back by now.
+      assertEquals(2, limit.availablePermits());
     }
 
     @Test
@@ -1236,8 +1236,8 @@ class ParallelTest {
       suppliers.forEach(Supplier::get);
 
       assertTrue(peak.get() <= 2, "expected max 2 async tasks, but was " + peak.get());
-      // A worker publishes its result before it releases its permit, so wait for the release.
-      awaitCondition(() -> limit.availablePermits() == 2);
+      // A worker releases its permit before it publishes its result, so all are back by now.
+      assertEquals(2, limit.availablePermits());
     }
 
     @Test
@@ -1298,6 +1298,8 @@ class ParallelTest {
       // The cancelled workers must stop waiting, not hold their place until a permit frees up.
       awaitCondition(() -> !limit.hasQueuedThreads());
       limit.release();
+      // Negative check, so it needs a short wait: gives a worker that wrongly ran, or wrongly
+      // released a permit it never acquired, time to show up in the assertions below.
       Thread.sleep(100);
       assertEquals(0, started.get(), "tasks cancelled while waiting for a permit must not run");
       assertEquals(1, limit.availablePermits());
