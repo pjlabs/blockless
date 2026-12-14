@@ -122,6 +122,27 @@ and keep the semaphore in a field so it is shared. Combine both for large batche
 tasks that use the same semaphore from inside one of its tasks: if every permit is held by a waiting
 task, they deadlock.
 
+Build the limited `Parallel` once at startup and inject it, so every request shares one semaphore and
+each test can pass its own:
+
+```java
+// At startup: one shared limit for the profile service
+var profileParallel = parallel.withSharedLimit(new Semaphore(10)).withMaxConcurrency(10);
+var profileService = new ProfileService(profileParallel);
+
+class ProfileService {
+  private final Parallel parallel;
+
+  ProfileService(Parallel parallel) {
+    this.parallel = parallel;
+  }
+
+  Map<String, Profile> loadProfiles(List<String> userIds) {
+    return parallel.asMap(userIds, id -> loadProfile(id));
+  }
+}
+```
+
 Each task's worker is started before its timeout is registered. The timeout budget runs from
 registration; time queued for a concurrency slot and any delay before registration do not count.
 With `withSharedLimit`, the timeout is registered once the task holds its permit, so time spent
