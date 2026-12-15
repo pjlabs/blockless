@@ -1233,7 +1233,8 @@ class ParallelTest {
 
       final var suppliers =
           IntStream.range(0, 8).mapToObj(i -> limited.async(() -> callExternalService(i))).toList();
-      suppliers.forEach(Supplier::get);
+      assertEquals(
+          IntStream.range(0, 8).boxed().toList(), suppliers.stream().map(Supplier::get).toList());
 
       assertTrue(peak.get() <= 2, "expected max 2 async tasks, but was " + peak.get());
       // A worker releases its permit before it publishes its result, so all are back by now.
