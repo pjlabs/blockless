@@ -968,10 +968,17 @@ class ParallelTest {
       assertSame(original, assertThrows(IllegalArgumentException.class, supplier::get));
     }
 
+    // Ignores interrupts like a badly behaved task, but gives up after 10 seconds so a broken test
+    // fails instead of hanging.
     private String waitIgnoringInterrupts(CountDownLatch release, CountDownLatch interrupted) {
+      final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
       while (release.getCount() > 0) {
+        final var remaining = deadline - System.nanoTime();
+        if (remaining <= 0) {
+          throw new IllegalStateException("release did not open within 10 seconds");
+        }
         try {
-          release.await();
+          release.await(remaining, TimeUnit.NANOSECONDS);
         } catch (InterruptedException ignored) {
           interrupted.countDown();
         }
