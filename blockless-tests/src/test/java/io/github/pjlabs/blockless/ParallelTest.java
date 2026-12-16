@@ -56,6 +56,30 @@ class ParallelTest {
   }
 
   @Test
+  void finishedAsyncTaskGivesOutcomeToInterruptedCaller() {
+    for (final var p : List.of(parallel, parallel.withTimeout(Duration.ofSeconds(30)))) {
+      final var original = new IllegalStateException("broken");
+      final var succeeded = p.async(() -> "done");
+      final var failed =
+          p.<String>async(
+              () -> {
+                throw original;
+              });
+      assertEquals("done", succeeded.get());
+      assertSame(original, assertThrows(IllegalStateException.class, failed::get));
+
+      try {
+        Thread.currentThread().interrupt();
+        assertEquals("done", succeeded.get());
+        assertSame(original, assertThrows(IllegalStateException.class, failed::get));
+        assertTrue(Thread.currentThread().isInterrupted());
+      } finally {
+        Thread.interrupted();
+      }
+    }
+  }
+
+  @Test
   void preservesOriginalError() {
     for (final var p : List.of(parallel, parallel.withTimeout(Duration.ofSeconds(30)))) {
       final var original = new AssertionError("task failed");
@@ -726,7 +750,7 @@ class ParallelTest {
 
     @Test
     void timeoutOverflowFailsBeforeTaskStarts() throws InterruptedException {
-      final var ran = new AtomicBoolean();
+      final var started = new CountDownLatch(1);
       final var overflowing = parallel.withTimeout(Duration.ofSeconds(Long.MAX_VALUE));
 
       assertThrows(
@@ -734,7 +758,7 @@ class ParallelTest {
           () ->
               overflowing.async(
                   () -> {
-                    ran.set(true);
+                    started.countDown();
                     return "ran";
                   }));
       assertThrows(
@@ -743,12 +767,11 @@ class ParallelTest {
               overflowing.map(
                   List.of(1),
                   item -> {
-                    ran.set(true);
+                    started.countDown();
                     return item;
                   }));
 
-      Thread.sleep(200);
-      assertFalse(ran.get());
+      assertFalse(started.await(200, TimeUnit.MILLISECONDS), "invalid timeout must not start work");
     }
 
     @Test
@@ -1348,13 +1371,13 @@ class ParallelTest {
 
   /** Blocks until {@code release} opens, counting down {@code interrupted} on each interrupt. */
   private static String waitIgnoringInterrupts(CountDownLatch release, CountDownLatch interrupted) {
-    while (true) {
+    while (release.getCount() > 0) {
       try {
         release.await();
-        return "late result";
       } catch (InterruptedException ignored) {
         interrupted.countDown();
       }
     }
+    return "late result";
   }
 }
