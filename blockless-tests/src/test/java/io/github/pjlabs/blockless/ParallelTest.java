@@ -1,5 +1,6 @@
 package io.github.pjlabs.blockless;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -1182,22 +1183,6 @@ class ParallelTest {
       }
     }
 
-    /** Retries {@code assertion} for up to 3 seconds, then rethrows its last failure. */
-    private void awaitAssertion(Runnable assertion) throws InterruptedException {
-      final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
-      AssertionError lastFailure;
-      do {
-        try {
-          assertion.run();
-          return;
-        } catch (AssertionError failure) {
-          lastFailure = failure;
-        }
-        Thread.sleep(10);
-      } while (System.nanoTime() < deadline);
-      throw lastFailure;
-    }
-
     @Test
     void limitsSimultaneousCallsOnOneInstance() throws Exception {
       final var limit = new Semaphore(3);
@@ -1274,7 +1259,9 @@ class ParallelTest {
                   }));
 
       // map() does not wait for cancelled workers to exit, so wait for their permits.
-      awaitAssertion(() -> assertEquals(2, limit.availablePermits()));
+      await()
+          .atMost(Duration.ofSeconds(3))
+          .untilAsserted(() -> assertEquals(2, limit.availablePermits()));
     }
 
     @Test
@@ -1297,14 +1284,18 @@ class ParallelTest {
 
       // Interrupting the map() caller cancels its tasks, which are all waiting for the permit.
       // An interrupted async() waiter does not cancel its task, so map() is the way to cancel.
-      awaitAssertion(() -> assertEquals(3, limit.getQueueLength()));
+      await()
+          .atMost(Duration.ofSeconds(3))
+          .untilAsserted(() -> assertEquals(3, limit.getQueueLength()));
       caller.interrupt();
       final var failure =
           assertThrows(ExecutionException.class, () -> waiting.get(3, TimeUnit.SECONDS));
       assertInstanceOf(InterruptedException.class, failure.getCause().getCause());
 
       // The cancelled workers must stop waiting, not hold their place until a permit frees up.
-      awaitAssertion(() -> assertFalse(limit.hasQueuedThreads()));
+      await()
+          .atMost(Duration.ofSeconds(3))
+          .untilAsserted(() -> assertFalse(limit.hasQueuedThreads()));
       limit.release();
       // Negative check, so it needs a short wait: gives a worker that wrongly ran, or wrongly
       // released a permit it never acquired, time to show up in the assertions below.
@@ -1344,7 +1335,9 @@ class ParallelTest {
       } finally {
         release.countDown();
       }
-      awaitAssertion(() -> assertEquals(1, limit.availablePermits()));
+      await()
+          .atMost(Duration.ofSeconds(3))
+          .untilAsserted(() -> assertEquals(1, limit.availablePermits()));
     }
 
     @Test
