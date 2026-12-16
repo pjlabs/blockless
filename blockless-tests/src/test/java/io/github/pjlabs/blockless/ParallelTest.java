@@ -1,5 +1,6 @@
 package io.github.pjlabs.blockless;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -723,8 +724,7 @@ class ParallelTest {
                     return item;
                   }));
 
-      Thread.sleep(200);
-      assertFalse(ran.get());
+      await().during(Duration.ofMillis(200)).atMost(Duration.ofSeconds(1)).until(() -> !ran.get());
     }
 
     @Test
