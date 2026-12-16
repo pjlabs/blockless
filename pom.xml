@@ -51,7 +51,6 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.release>21</maven.compiler.release>
         <junit.version>5.11.4</junit.version>
-        <awaitility.version>4.4.0</awaitility.version>
         <slf4j.version>2.0.17</slf4j.version>
         <grpc.version>1.77.0</grpc.version>
         <opentelemetry.version>1.51.0</opentelemetry.version>

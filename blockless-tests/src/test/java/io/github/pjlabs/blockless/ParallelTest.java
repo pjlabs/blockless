@@ -1,6 +1,5 @@
 package io.github.pjlabs.blockless;
 
-import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -703,7 +702,7 @@ class ParallelTest {
 
     @Test
     void timeoutOverflowFailsBeforeTaskStarts() throws InterruptedException {
-      final var ran = new AtomicBoolean();
+      final var started = new CountDownLatch(1);
       final var overflowing = parallel.withTimeout(Duration.ofSeconds(Long.MAX_VALUE));
 
       assertThrows(
@@ -711,7 +710,7 @@ class ParallelTest {
           () ->
               overflowing.async(
                   () -> {
-                    ran.set(true);
+                    started.countDown();
                     return "ran";
                   }));
       assertThrows(
@@ -720,11 +719,11 @@ class ParallelTest {
               overflowing.map(
                   List.of(1),
                   item -> {
-                    ran.set(true);
+                    started.countDown();
                     return item;
                   }));
 
-      await().during(Duration.ofMillis(200)).atMost(Duration.ofSeconds(1)).until(() -> !ran.get());
+      assertFalse(started.await(200, TimeUnit.MILLISECONDS), "invalid timeout must not start work");
     }
 
     @Test
