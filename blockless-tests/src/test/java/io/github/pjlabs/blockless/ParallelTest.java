@@ -969,14 +969,14 @@ class ParallelTest {
     }
 
     private String waitIgnoringInterrupts(CountDownLatch release, CountDownLatch interrupted) {
-      while (true) {
+      while (release.getCount() > 0) {
         try {
           release.await();
-          return "late result";
         } catch (InterruptedException ignored) {
           interrupted.countDown();
         }
       }
+      return "late result";
     }
 
     @Test
