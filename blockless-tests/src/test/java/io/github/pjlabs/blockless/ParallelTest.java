@@ -28,7 +28,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -1183,12 +1182,20 @@ class ParallelTest {
       }
     }
 
-    private void awaitCondition(BooleanSupplier condition) throws InterruptedException {
+    /** Retries {@code assertion} for up to 3 seconds, then rethrows its last failure. */
+    private void awaitAssertion(Runnable assertion) throws InterruptedException {
       final var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
-      while (!condition.getAsBoolean()) {
-        assertTrue(System.nanoTime() < deadline, "condition not met within 3 seconds");
+      AssertionError lastFailure;
+      do {
+        try {
+          assertion.run();
+          return;
+        } catch (AssertionError failure) {
+          lastFailure = failure;
+        }
         Thread.sleep(10);
-      }
+      } while (System.nanoTime() < deadline);
+      throw lastFailure;
     }
 
     @Test
@@ -1267,7 +1274,7 @@ class ParallelTest {
                   }));
 
       // map() does not wait for cancelled workers to exit, so wait for their permits.
-      awaitCondition(() -> limit.availablePermits() == 2);
+      awaitAssertion(() -> assertEquals(2, limit.availablePermits()));
     }
 
     @Test
@@ -1290,14 +1297,14 @@ class ParallelTest {
 
       // Interrupting the map() caller cancels its tasks, which are all waiting for the permit.
       // An interrupted async() waiter does not cancel its task, so map() is the way to cancel.
-      awaitCondition(() -> limit.getQueueLength() == 3);
+      awaitAssertion(() -> assertEquals(3, limit.getQueueLength()));
       caller.interrupt();
       final var failure =
           assertThrows(ExecutionException.class, () -> waiting.get(3, TimeUnit.SECONDS));
       assertInstanceOf(InterruptedException.class, failure.getCause().getCause());
 
       // The cancelled workers must stop waiting, not hold their place until a permit frees up.
-      awaitCondition(() -> !limit.hasQueuedThreads());
+      awaitAssertion(() -> assertFalse(limit.hasQueuedThreads()));
       limit.release();
       // Negative check, so it needs a short wait: gives a worker that wrongly ran, or wrongly
       // released a permit it never acquired, time to show up in the assertions below.
@@ -1337,7 +1344,7 @@ class ParallelTest {
       } finally {
         release.countDown();
       }
-      awaitCondition(() -> limit.availablePermits() == 1);
+      awaitAssertion(() -> assertEquals(1, limit.availablePermits()));
     }
 
     @Test
